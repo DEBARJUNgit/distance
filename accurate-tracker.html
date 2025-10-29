@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Accurate Real-Time Distance Tracker</title>
+    <style>
+        body { font-family: Arial, sans-serif; text-align: center; max-width: 600px; margin: 0 auto; padding: 20px; }
+        button { padding: 10px 20px; margin: 10px; background: #007bff; color: white; border: none; border-radius: 5px; cursor: pointer; }
+        button:hover { background: #0056b3; }
+        button:disabled { background: #ccc; cursor: not-allowed; }
+        #status, #distance, #stats { font-size: 16px; margin: 10px; padding: 10px; border: 1px solid #ddd; border-radius: 5px; }
+        #map { height: 300px; margin-top: 20px; }
+    </style>
+</head>
+<body>
+    <h1>Accurate GPS Distance Tracker</h1>
+    <p>Enhanced for precision: Filters noise, uses advanced math. Grant location access and move!</p>
+    
+    <button id="startBtn">Start Tracking</button>
+    <button id="stopBtn" disabled>Stop Tracking</button>
+    
+    <div id="status">Waiting for start...</div>
+    <div id="distance">Total Distance: 0 km (0 miles)</div>
+    <div id="stats">Accuracy: -- | Speed: -- km/h</div>
+    
+    <div id="map"></div>
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    
+    <script>
+        let watchId = null;
+        let startPos = null;
+        let lastValidPos = null;
+        let totalDistance = 0;
+        let path = [];
+        let map;
+        const MIN_DISTANCE_THRESHOLD = 0.005; // 5 meters in km
+        const MAX_ACCURACY = 50; // Ignore if error >50m
+
+        // Vincenty formula for geodesic distance (more accurate)
+        function vincentyDistance(lat1, lon1, lat2, lon2, alt1 = 0, alt2 = 0) {
+            const a = 6378137; // WGS-84 semi-major axis
+            const b = 6356752.3142; // semi-minor axis
+            const f = 1 / 298.257223563; // flattening
+
+            const L = (lon2 - lon1) * Math.PI / 180;
+            const U1 = Math.atan((1 - f) * Math.tan(lat1 * Math.PI / 180));
+            const U2 = Math.atan((1 - f) * Math.tan(lat2 * Math.PI / 180));
+            const sinU1 = Math.sin(U1), cosU1 = Math.cos(U1);
+            const sinU2 = Math.sin(U2), cosU2 = Math.cos(U2);
+
+            let lambda = L, lambdaP;
+            let iterLimit = 100;
+            do {
+                const sinLambda = Math.sin(lambda), cosLambda = Math.cos(lambda);
+                const sinSigma = Math.sqrt((cosU2 * sinLambda) ** 2 + (cosU1 * sinU2 - sinU1 * cosU2 * cosLambda) ** 2);
+                if (sinSigma === 0) return 0;
+                const cosSigma = sinU1 * sinU2 + cosU1 * cosU2 * cosLambda;
+                const sigma = Math.atan2(sinSigma, cosSigma);
+                const sinAlpha = cosU1 * cosU2 * sinLambda / sinSigma;
+                const cos2Alpha = 1 - sinAlpha ** 2;
+                const cos2SigmaM = cosSigma - 2 * sinU1 * sinU2 / cos2Alpha;
+                const C = f / 16 * cos2Alpha * (4 + f * (4 - 3 * cos2Alpha));
+                lambdaP = lambda;
+                lambda = L + (1 - C) * f * sinAlpha * (sigma + C * sinSigma * (cos2SigmaM + C * cosSigma * (-1 + 2 * cos2SigmaM ** 2)));
+            } while (Math.abs(lambda - lambdaP) > 1e-12 && --iterLimit > 0);
+
+            if (iterLimit === 0) return NaN; // Convergence failed
+
+            const u2 = cos2Alpha * (a ** 2 - b ** 2) / (b ** 2);
+            const A = 1 + u2 / 16384 * (4096 + u2 * (-768 + u2 * (320 - 175 * u2)));
+            const B = u2 / 1024 * (256 + u2 * (-128 + u2 * (74 - 47 * u2)));
+            const cosSigma = cosU1 * cosU2 * Math.sin(lambda) / sinSigma; // Adjusted
+            const deltaSigma = B * sinSigma * (cos2SigmaM + B / 4 * (cosSigma * (-1 + 2 * cos2SigmaM ** 2) - B / 6 * cos2SigmaM * (-3 + 4 * sinSigma ** 2) * (-3 + 4 * cos2SigmaM ** 2)));
+            let s = b * A * (sigma - deltaSigma);
+
+            // Add elevation difference
+            const elevDiff = Math.abs(alt2 - alt1);
+            s += elevDiff; // Approximate 3D by adding vertical
+
+            return s / 1000; // km
+        }
+
+        // Update display with filtering
+        function updateDisplay(pos) {
+            if (pos.coords.accuracy > MAX_ACCURACY) {
+                document.getElementById('status').textContent = `Low accuracy (${pos.coords.accuracy.toFixed(0)}m) - ignoring update.`;
+                return;
+            }
+
+            const currentLat = pos.coords.latitude;
+            const currentLon = pos.coords.longitude;
+            const currentAlt = pos.coords.altitude || 0;
+            const statusEl = document.getElementById('status');
+            const distanceEl = document.getElementById('distance');
+            const statsEl = document.getElementById('stats');
+
+            statusEl.textContent = `Pos: ${currentLat.toFixed(4)}, ${currentLon.toFixed(4)} (Acc: ${pos.coords.accuracy.toFixed(0)}m)`;
+
+            if (lastValidPos) {
+                const deltaDist = vincentyDistance(
+                    lastValidPos.coords.latitude, lastValidPos.coords.longitude, lastValidPos.coords.altitude || 0,
+                    currentLat, currentLon, currentAlt
+                );
+                if (deltaDist >= MIN_DISTANCE_THRESHOLD) {
+                    totalDistance += deltaDist;
+                } else {
+                    statusEl.textContent += ' (Filtered noise)';
+                }
+            }
+
+            const miles = totalDistance * 0.621371;
+            distanceEl.textContent = `Total Distance: ${totalDistance.toFixed(3)} km (${miles.toFixed(3)} miles)`;
+
+            // Speed (if available)
+            const speed = pos.coords.speed ? (pos.coords.speed * 3.6).toFixed(1) : '--'; // m/s to km/h
+            statsEl.textContent = `Accuracy: ${pos.coords.accuracy.toFixed(0)}m | Speed: ${speed} km/h`;
+
+            lastValidPos = pos;
+
+            // Map update
+            if (map) {
+                L.marker([currentLat, currentLon]).addTo(map);
+                path.push([currentLat, currentLon]);
+                L.polyline(path, {color: 'blue', weight: 3}).addTo(map);
+                map.fitBounds(path, {padding: [10, 10]});
+            }
+        }
+
+        // Start
+        document.getElementById('startBtn').addEventListener('click', () => {
+            if (!navigator.geolocation) {
+                alert('Geolocation not supported.');
+                return;
+            }
+
+            navigator.geolocation.getCurrentPosition((pos) => {
+                startPos = lastValidPos = pos;
+                totalDistance = 0;
+                path = [[pos.coords.latitude, pos.coords.longitude]];
+                statusEl.textContent = 'Started from initial pos. Moving?';
+
+                // Init map
+                if (!map) {
+                    map = L.map('map').setView([pos.coords.latitude, pos.coords.longitude], 15);
+                    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png').addTo(map);
+                }
+            }, (err) => alert('Initial pos error: ' + err.message));
+
+            // Watch with higher precision
+            watchId = navigator.geolocation.watchPosition(
+                updateDisplay,
+                (err) => { console.error(err); document.getElementById('status').textContent = 'Watch error: ' + err.message; },
+                { enableHighAccuracy: true, timeout: 2000, maximumAge: 1000 } // Faster, fresher
+            );
+
+            document.getElementById('startBtn').disabled = true;
+            document.getElementById('stopBtn').disabled = false;
+        });
+
+        // Stop
+        document.getElementById('stopBtn').addEventListener('click', () => {
+            if (watchId) navigator.geolocation.clearWatch(watchId);
+            watchId = null;
+            document.getElementById('startBtn').disabled = false;
+            document.getElementById('stopBtn').disabled = true;
+            document.getElementById('status').textContent = 'Stopped. Final stats above.';
+        });
+    </script>
+</body>
+</html>
